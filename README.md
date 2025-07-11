@@ -1,6 +1,6 @@
 # 🎯 NFT Staking for Boosts
 
-> A Stacks blockchain smart contract that allows users to stake NFTs and earn rewards with boost multipliers! 🚀
+A Stacks blockchain smart contract that allows users to stake NFTs and earn rewards with boost multipliers! 🚀
 
 ## 📖 Overview
 

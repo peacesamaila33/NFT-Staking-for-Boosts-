@@ -9,6 +9,7 @@
 (define-constant ERR_CONTRACT_PAUSED (err u107))
 (define-constant ERR_INVALID_TOKEN_ID (err u108))
 (define-constant ERR_NOT_OWNER (err u109))
+(define-constant ERR_INVALID_COLLECTION (err u110))
 
 (define-fungible-token boost-token)
 
@@ -41,6 +42,21 @@
   principal
 )
 
+(define-map nft-collections
+  uint
+  (string-ascii 50)
+)
+
+(define-map collection-bonus-rates
+  (string-ascii 50)
+  uint
+)
+
+(define-map user-collection-stakes
+  { user: principal, collection: (string-ascii 50) }
+  uint
+)
+
 (define-data-var base-reward-rate uint u10)
 (define-data-var total-staked-count uint u0)
 (define-data-var contract-paused bool false)
@@ -50,12 +66,40 @@
   (default-to u100 (map-get? nft-boost-rates token-id))
 )
 
+(define-private (get-collection-bonus (user principal) (collection (string-ascii 50)))
+  (let (
+    (user-collection-count (default-to u0 (map-get? user-collection-stakes { user: user, collection: collection })))
+    (collection-bonus-rate (default-to u0 (map-get? collection-bonus-rates collection)))
+  )
+    (if (>= user-collection-count u3)
+      collection-bonus-rate
+      u0
+    )
+  )
+)
+
 (define-private (calculate-rewards (staked-at uint) (boost-multiplier uint) (last-claim uint))
   (let (
     (blocks-since-claim (- stacks-block-height last-claim))
     (base-rewards (* blocks-since-claim (var-get base-reward-rate)))
   )
     (/ (* base-rewards boost-multiplier) u100)
+  )
+)
+
+(define-private (calculate-rewards-with-collection (token-id uint) (owner principal) (staked-at uint) (boost-multiplier uint) (last-claim uint))
+  (let (
+    (base-rewards (calculate-rewards staked-at boost-multiplier last-claim))
+    (collection (map-get? nft-collections token-id))
+  )
+    (match collection
+      some-collection (let (
+        (collection-bonus (get-collection-bonus owner some-collection))
+      )
+        (+ base-rewards (/ (* base-rewards collection-bonus) u100))
+      )
+      base-rewards
+    )
   )
 )
 
@@ -82,12 +126,45 @@
   )
 )
 
+(define-private (update-collection-stake (user principal) (collection (string-ascii 50)) (count-change int))
+  (let (
+    (current-count (default-to u0 (map-get? user-collection-stakes { user: user, collection: collection })))
+    (new-count (if (> count-change 0)
+      (+ current-count (to-uint count-change))
+      (- current-count (to-uint (* count-change -1)))
+    ))
+  )
+    (if (> new-count u0)
+      (map-set user-collection-stakes { user: user, collection: collection } new-count)
+      (map-delete user-collection-stakes { user: user, collection: collection })
+    )
+  )
+)
+
 (define-public (mint-nft (token-id uint) (recipient principal))
   (begin
     (asserts! (is-contract-owner) ERR_NOT_AUTHORIZED)
     (asserts! (not (var-get contract-paused)) ERR_CONTRACT_PAUSED)
     (map-set nft-owners token-id recipient)
     (ok token-id)
+  )
+)
+
+(define-public (set-nft-collection (token-id uint) (collection (string-ascii 50)))
+  (begin
+    (asserts! (is-contract-owner) ERR_NOT_AUTHORIZED)
+    (asserts! (> (len collection) u0) ERR_INVALID_COLLECTION)
+    (map-set nft-collections token-id collection)
+    (ok true)
+  )
+)
+
+(define-public (set-collection-bonus-rate (collection (string-ascii 50)) (bonus-rate uint))
+  (begin
+    (asserts! (is-contract-owner) ERR_NOT_AUTHORIZED)
+    (asserts! (> (len collection) u0) ERR_INVALID_COLLECTION)
+    (map-set collection-bonus-rates collection bonus-rate)
+    (ok true)
   )
 )
 
@@ -105,6 +182,7 @@
     (owner tx-sender)
     (stake-key { token-id: token-id, owner: owner })
     (boost-multiplier (get-boost-multiplier token-id))
+    (collection (map-get? nft-collections token-id))
   )
     (asserts! (not (var-get contract-paused)) ERR_CONTRACT_PAUSED)
     (asserts! (is-nft-owner token-id owner) ERR_NOT_OWNER)
@@ -119,6 +197,12 @@
     
     (update-user-stake owner 1)
     (var-set total-staked-count (+ (var-get total-staked-count) u1))
+    
+    (match collection
+      some-collection (update-collection-stake owner some-collection 1)
+      true
+    )
+    
     (ok true)
   )
 )
@@ -128,7 +212,10 @@
     (owner tx-sender)
     (stake-key { token-id: token-id, owner: owner })
     (stake-info (unwrap! (map-get? staked-nfts stake-key) ERR_NOT_STAKED))
-    (pending-rewards (calculate-rewards 
+    (collection (map-get? nft-collections token-id))
+    (pending-rewards (calculate-rewards-with-collection 
+      token-id
+      owner
       (get staked-at stake-info) 
       (get boost-multiplier stake-info)
       (get last-claim stake-info)
@@ -139,6 +226,11 @@
     (map-delete staked-nfts stake-key)
     (update-user-stake owner -1)
     (var-set total-staked-count (- (var-get total-staked-count) u1))
+    
+    (match collection
+      some-collection (update-collection-stake owner some-collection -1)
+      true
+    )
     
     (if (> pending-rewards u0)
       (begin
@@ -157,7 +249,9 @@
     (owner tx-sender)
     (stake-key { token-id: token-id, owner: owner })
     (stake-info (unwrap! (map-get? staked-nfts stake-key) ERR_NOT_STAKED))
-    (pending-rewards (calculate-rewards 
+    (pending-rewards (calculate-rewards-with-collection 
+      token-id
+      owner
       (get staked-at stake-info) 
       (get boost-multiplier stake-info)
       (get last-claim stake-info)
@@ -237,7 +331,9 @@
   (let (
     (stake-info (unwrap! (map-get? staked-nfts { token-id: token-id, owner: owner }) (err u0)))
   )
-    (ok (calculate-rewards 
+    (ok (calculate-rewards-with-collection 
+      token-id
+      owner
       (get staked-at stake-info) 
       (get boost-multiplier stake-info)
       (get last-claim stake-info)
@@ -276,4 +372,20 @@
 
 (define-read-only (is-paused)
   (var-get contract-paused)
+)
+
+(define-read-only (get-nft-collection (token-id uint))
+  (map-get? nft-collections token-id)
+)
+
+(define-read-only (get-collection-bonus-rate (collection (string-ascii 50)))
+  (map-get? collection-bonus-rates collection)
+)
+
+(define-read-only (get-user-collection-stakes (user principal) (collection (string-ascii 50)))
+  (map-get? user-collection-stakes { user: user, collection: collection })
+)
+
+(define-read-only (get-collection-bonus-for-user (user principal) (collection (string-ascii 50)))
+  (get-collection-bonus user collection)
 )
