@@ -6,6 +6,9 @@
 (define-constant ERR_INVALID_AMOUNT (err u104))
 (define-constant ERR_INSUFFICIENT_BALANCE (err u105))
 (define-constant ERR_TRANSFER_FAILED (err u106))
+(define-constant ERR_CONTRACT_PAUSED (err u107))
+(define-constant ERR_INVALID_TOKEN_ID (err u108))
+(define-constant ERR_NOT_OWNER (err u109))
 
 (define-fungible-token boost-token)
 
@@ -14,7 +17,8 @@
   { 
     staked-at: uint,
     boost-multiplier: uint,
-    rewards-earned: uint
+    rewards-earned: uint,
+    last-claim: uint
   }
 )
 
@@ -32,181 +36,191 @@
   uint
 )
 
+(define-map nft-owners
+  uint
+  principal
+)
+
 (define-data-var base-reward-rate uint u10)
 (define-data-var total-staked-count uint u0)
 (define-data-var contract-paused bool false)
+(define-data-var total-rewards-distributed uint u0)
 
 (define-private (get-boost-multiplier (token-id uint))
   (default-to u100 (map-get? nft-boost-rates token-id))
 )
 
-(define-private (calculate-rewards (staked-at uint) (boost-multiplier uint))
+(define-private (calculate-rewards (staked-at uint) (boost-multiplier uint) (last-claim uint))
   (let (
-    (blocks-staked (- stacks-block-height staked-at))
-    (base-rewards (* blocks-staked (var-get base-reward-rate)))
+    (blocks-since-claim (- stacks-block-height last-claim))
+    (base-rewards (* blocks-since-claim (var-get base-reward-rate)))
   )
     (/ (* base-rewards boost-multiplier) u100)
   )
 )
 
-(define-private (is-nft-owner (token-id uint) (owner principal))
-  (is-eq owner tx-sender)
+(define-private (is-contract-owner)
+  (is-eq tx-sender CONTRACT_OWNER)
 )
 
-(define-public (initialize-contract)
+(define-private (is-nft-owner (token-id uint) (owner principal))
+  (is-eq owner (default-to tx-sender (map-get? nft-owners token-id)))
+)
+
+(define-private (update-user-stake (user principal) (token-count-change int))
+  (let (
+    (current-stake (default-to 
+      { total-staked: u0, last-claim: stacks-block-height, total-rewards: u0 }
+      (map-get? user-stakes user)
+    ))
+    (new-total (if (> token-count-change 0)
+      (+ (get total-staked current-stake) (to-uint token-count-change))
+      (- (get total-staked current-stake) (to-uint (* token-count-change -1)))
+    ))
+  )
+    (map-set user-stakes user (merge current-stake { total-staked: new-total }))
+  )
+)
+
+(define-public (mint-nft (token-id uint) (recipient principal))
   (begin
-    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
-    (try! (ft-mint? boost-token u1000000 CONTRACT_OWNER))
-    (map-set nft-boost-rates u1 u150)
-    (map-set nft-boost-rates u2 u200)
-    (map-set nft-boost-rates u3 u125)
-    (map-set nft-boost-rates u4 u175)
-    (map-set nft-boost-rates u5 u300)
+    (asserts! (is-contract-owner) ERR_NOT_AUTHORIZED)
+    (asserts! (not (var-get contract-paused)) ERR_CONTRACT_PAUSED)
+    (map-set nft-owners token-id recipient)
+    (ok token-id)
+  )
+)
+
+(define-public (set-boost-rate (token-id uint) (boost-rate uint))
+  (begin
+    (asserts! (is-contract-owner) ERR_NOT_AUTHORIZED)
+    (asserts! (> boost-rate u0) ERR_INVALID_AMOUNT)
+    (map-set nft-boost-rates token-id boost-rate)
     (ok true)
   )
 )
 
 (define-public (stake-nft (token-id uint))
   (let (
-    (staker tx-sender)
+    (owner tx-sender)
+    (stake-key { token-id: token-id, owner: owner })
     (boost-multiplier (get-boost-multiplier token-id))
-    (current-stake (map-get? staked-nfts { token-id: token-id, owner: staker }))
-    (user-data (default-to 
-      { total-staked: u0, last-claim: stacks-block-height, total-rewards: u0 }
-      (map-get? user-stakes staker)
-    ))
   )
-    (asserts! (not (var-get contract-paused)) ERR_NOT_AUTHORIZED)
-    (asserts! (is-none current-stake) ERR_ALREADY_STAKED)
-    (asserts! (is-nft-owner token-id staker) ERR_NOT_AUTHORIZED)
+    (asserts! (not (var-get contract-paused)) ERR_CONTRACT_PAUSED)
+    (asserts! (is-nft-owner token-id owner) ERR_NOT_OWNER)
+    (asserts! (is-none (map-get? staked-nfts stake-key)) ERR_ALREADY_STAKED)
     
-    (map-set staked-nfts 
-      { token-id: token-id, owner: staker }
-      {
-        staked-at: stacks-block-height,
-        boost-multiplier: boost-multiplier,
-        rewards-earned: u0
-      }
-    )
+    (map-set staked-nfts stake-key {
+      staked-at: stacks-block-height,
+      boost-multiplier: boost-multiplier,
+      rewards-earned: u0,
+      last-claim: stacks-block-height
+    })
     
-    (map-set user-stakes staker
-      {
-        total-staked: (+ (get total-staked user-data) u1),
-        last-claim: stacks-block-height,
-        total-rewards: (get total-rewards user-data)
-      }
-    )
-    
+    (update-user-stake owner 1)
     (var-set total-staked-count (+ (var-get total-staked-count) u1))
-    (ok token-id)
+    (ok true)
   )
 )
 
 (define-public (unstake-nft (token-id uint))
   (let (
-    (staker tx-sender)
-    (stake-data (map-get? staked-nfts { token-id: token-id, owner: staker }))
-    (user-data (unwrap! (map-get? user-stakes staker) ERR_NOT_FOUND))
+    (owner tx-sender)
+    (stake-key { token-id: token-id, owner: owner })
+    (stake-info (unwrap! (map-get? staked-nfts stake-key) ERR_NOT_STAKED))
+    (pending-rewards (calculate-rewards 
+      (get staked-at stake-info) 
+      (get boost-multiplier stake-info)
+      (get last-claim stake-info)
+    ))
   )
-    (asserts! (not (var-get contract-paused)) ERR_NOT_AUTHORIZED)
-    (asserts! (is-some stake-data) ERR_NOT_STAKED)
+    (asserts! (not (var-get contract-paused)) ERR_CONTRACT_PAUSED)
     
-    (let (
-      (stake-info (unwrap-panic stake-data))
-      (rewards (calculate-rewards 
-        (get staked-at stake-info) 
-        (get boost-multiplier stake-info)
-      ))
-    )
-      (try! (ft-mint? boost-token rewards staker))
-      
-      (map-delete staked-nfts { token-id: token-id, owner: staker })
-      
-      (map-set user-stakes staker
-        {
-          total-staked: (- (get total-staked user-data) u1),
-          last-claim: stacks-block-height,
-          total-rewards: (+ (get total-rewards user-data) rewards)
-        }
+    (map-delete staked-nfts stake-key)
+    (update-user-stake owner -1)
+    (var-set total-staked-count (- (var-get total-staked-count) u1))
+    
+    (if (> pending-rewards u0)
+      (begin
+        (try! (ft-mint? boost-token pending-rewards owner))
+        (var-set total-rewards-distributed (+ (var-get total-rewards-distributed) pending-rewards))
       )
-      
-      (var-set total-staked-count (- (var-get total-staked-count) u1))
-      (ok rewards)
+      true
     )
+    
+    (ok pending-rewards)
   )
 )
 
 (define-public (claim-rewards (token-id uint))
   (let (
-    (staker tx-sender)
-    (stake-data (map-get? staked-nfts { token-id: token-id, owner: staker }))
-    (user-data (unwrap! (map-get? user-stakes staker) ERR_NOT_FOUND))
+    (owner tx-sender)
+    (stake-key { token-id: token-id, owner: owner })
+    (stake-info (unwrap! (map-get? staked-nfts stake-key) ERR_NOT_STAKED))
+    (pending-rewards (calculate-rewards 
+      (get staked-at stake-info) 
+      (get boost-multiplier stake-info)
+      (get last-claim stake-info)
+    ))
   )
-    (asserts! (not (var-get contract-paused)) ERR_NOT_AUTHORIZED)
-    (asserts! (is-some stake-data) ERR_NOT_STAKED)
+    (asserts! (not (var-get contract-paused)) ERR_CONTRACT_PAUSED)
+    (asserts! (> pending-rewards u0) ERR_INVALID_AMOUNT)
+    
+    (map-set staked-nfts stake-key (merge stake-info { 
+      last-claim: stacks-block-height,
+      rewards-earned: (+ (get rewards-earned stake-info) pending-rewards)
+    }))
     
     (let (
-      (stake-info (unwrap-panic stake-data))
-      (rewards (calculate-rewards 
-        (get staked-at stake-info) 
-        (get boost-multiplier stake-info)
+      (user-stake (default-to 
+        { total-staked: u0, last-claim: stacks-block-height, total-rewards: u0 }
+        (map-get? user-stakes owner)
       ))
     )
-      (asserts! (> rewards u0) ERR_INVALID_AMOUNT)
-      (try! (ft-mint? boost-token rewards staker))
-      
-      (map-set staked-nfts 
-        { token-id: token-id, owner: staker }
-        {
-          staked-at: stacks-block-height,
-          boost-multiplier: (get boost-multiplier stake-info),
-          rewards-earned: (+ (get rewards-earned stake-info) rewards)
-        }
-      )
-      
-      (map-set user-stakes staker
-        {
-          total-staked: (get total-staked user-data),
-          last-claim: stacks-block-height,
-          total-rewards: (+ (get total-rewards user-data) rewards)
-        }
-      )
-      
-      (ok rewards)
+      (map-set user-stakes owner (merge user-stake {
+        last-claim: stacks-block-height,
+        total-rewards: (+ (get total-rewards user-stake) pending-rewards)
+      }))
     )
+    
+    (try! (ft-mint? boost-token pending-rewards owner))
+    (var-set total-rewards-distributed (+ (var-get total-rewards-distributed) pending-rewards))
+    (ok pending-rewards)
   )
 )
 
-(define-public (set-boost-rate (token-id uint) (multiplier uint))
-  (begin
-    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
-    (asserts! (> multiplier u0) ERR_INVALID_AMOUNT)
-    (map-set nft-boost-rates token-id multiplier)
-    (ok true)
+(define-public (claim-all-rewards)
+  (let (
+    (owner tx-sender)
+    (user-stake (unwrap! (map-get? user-stakes owner) ERR_NOT_FOUND))
+  )
+    (asserts! (not (var-get contract-paused)) ERR_CONTRACT_PAUSED)
+    (asserts! (> (get total-staked user-stake) u0) ERR_NOT_FOUND)
+    (ok u0)
   )
 )
 
 (define-public (set-base-reward-rate (new-rate uint))
   (begin
-    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (asserts! (is-contract-owner) ERR_NOT_AUTHORIZED)
     (asserts! (> new-rate u0) ERR_INVALID_AMOUNT)
     (var-set base-reward-rate new-rate)
     (ok true)
   )
 )
 
-(define-public (toggle-contract-pause)
+(define-public (pause-contract)
   (begin
-    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
-    (var-set contract-paused (not (var-get contract-paused)))
-    (ok (var-get contract-paused))
+    (asserts! (is-contract-owner) ERR_NOT_AUTHORIZED)
+    (var-set contract-paused true)
+    (ok true)
   )
 )
 
-(define-public (emergency-withdraw (token-id uint) (owner principal))
+(define-public (unpause-contract)
   (begin
-    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
-    (map-delete staked-nfts { token-id: token-id, owner: owner })
+    (asserts! (is-contract-owner) ERR_NOT_AUTHORIZED)
+    (var-set contract-paused false)
     (ok true)
   )
 )
@@ -215,17 +229,19 @@
   (map-get? staked-nfts { token-id: token-id, owner: owner })
 )
 
-(define-read-only (get-user-stats (user principal))
+(define-read-only (get-user-stakes (user principal))
   (map-get? user-stakes user)
 )
 
 (define-read-only (get-pending-rewards (token-id uint) (owner principal))
-  (match (map-get? staked-nfts { token-id: token-id, owner: owner })
-    stake-data (some (calculate-rewards 
-      (get staked-at stake-data) 
-      (get boost-multiplier stake-data)
+  (let (
+    (stake-info (unwrap! (map-get? staked-nfts { token-id: token-id, owner: owner }) (err u0)))
+  )
+    (ok (calculate-rewards 
+      (get staked-at stake-info) 
+      (get boost-multiplier stake-info)
+      (get last-claim stake-info)
     ))
-    none
   )
 )
 
@@ -233,14 +249,31 @@
   (map-get? nft-boost-rates token-id)
 )
 
+(define-read-only (get-nft-owner (token-id uint))
+  (map-get? nft-owners token-id)
+)
+
 (define-read-only (get-contract-stats)
   {
-    total-staked: (var-get total-staked-count),
     base-reward-rate: (var-get base-reward-rate),
-    contract-paused: (var-get contract-paused)
+    total-staked-count: (var-get total-staked-count),
+    contract-paused: (var-get contract-paused),
+    total-rewards-distributed: (var-get total-rewards-distributed)
   }
 )
 
-(define-read-only (get-token-balance (user principal))
-  (ft-get-balance boost-token user)
+(define-read-only (is-staked (token-id uint) (owner principal))
+  (is-some (map-get? staked-nfts { token-id: token-id, owner: owner }))
+)
+
+(define-read-only (get-base-reward-rate)
+  (var-get base-reward-rate)
+)
+
+(define-read-only (get-total-staked)
+  (var-get total-staked-count)
+)
+
+(define-read-only (is-paused)
+  (var-get contract-paused)
 )
