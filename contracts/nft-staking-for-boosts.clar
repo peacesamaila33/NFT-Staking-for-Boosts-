@@ -10,6 +10,8 @@
 (define-constant ERR_INVALID_TOKEN_ID (err u108))
 (define-constant ERR_NOT_OWNER (err u109))
 (define-constant ERR_INVALID_COLLECTION (err u110))
+(define-constant ERR_STILL_LOCKED (err u111))
+(define-constant ERR_INVALID_LOCK_PERIOD (err u112))
 
 (define-fungible-token boost-token)
 
@@ -57,6 +59,19 @@
   uint
 )
 
+(define-map lock-period-multipliers
+  uint
+  uint
+)
+
+(define-map nft-lock-info
+  { token-id: uint, owner: principal }
+  {
+    lock-period: uint,
+    lock-end-block: uint
+  }
+)
+
 (define-data-var base-reward-rate uint u10)
 (define-data-var total-staked-count uint u0)
 (define-data-var contract-paused bool false)
@@ -78,6 +93,28 @@
   )
 )
 
+(define-private (get-lock-multiplier (token-id uint) (owner principal))
+  (let (
+    (lock-info (map-get? nft-lock-info { token-id: token-id, owner: owner }))
+  )
+    (match lock-info
+      some-lock (default-to u100 (map-get? lock-period-multipliers (get lock-period some-lock)))
+      u100
+    )
+  )
+)
+
+(define-private (is-lock-expired (token-id uint) (owner principal))
+  (let (
+    (lock-info (map-get? nft-lock-info { token-id: token-id, owner: owner }))
+  )
+    (match lock-info
+      some-lock (>= stacks-block-height (get lock-end-block some-lock))
+      true
+    )
+  )
+)
+
 (define-private (calculate-rewards (staked-at uint) (boost-multiplier uint) (last-claim uint))
   (let (
     (blocks-since-claim (- stacks-block-height last-claim))
@@ -91,14 +128,19 @@
   (let (
     (base-rewards (calculate-rewards staked-at boost-multiplier last-claim))
     (collection (map-get? nft-collections token-id))
+    (lock-multiplier (get-lock-multiplier token-id owner))
   )
-    (match collection
-      some-collection (let (
-        (collection-bonus (get-collection-bonus owner some-collection))
+    (let (
+      (rewards-with-lock (/ (* base-rewards lock-multiplier) u100))
+    )
+      (match collection
+        some-collection (let (
+          (collection-bonus (get-collection-bonus owner some-collection))
+        )
+          (+ rewards-with-lock (/ (* rewards-with-lock collection-bonus) u100))
+        )
+        rewards-with-lock
       )
-        (+ base-rewards (/ (* base-rewards collection-bonus) u100))
-      )
-      base-rewards
     )
   )
 )
@@ -168,6 +210,15 @@
   )
 )
 
+(define-public (set-lock-period-multiplier (lock-period uint) (multiplier uint))
+  (begin
+    (asserts! (is-contract-owner) ERR_NOT_AUTHORIZED)
+    (asserts! (> multiplier u0) ERR_INVALID_AMOUNT)
+    (map-set lock-period-multipliers lock-period multiplier)
+    (ok true)
+  )
+)
+
 (define-public (set-boost-rate (token-id uint) (boost-rate uint))
   (begin
     (asserts! (is-contract-owner) ERR_NOT_AUTHORIZED)
@@ -207,6 +258,43 @@
   )
 )
 
+(define-public (stake-nft-with-lock (token-id uint) (lock-period uint))
+  (let (
+    (owner tx-sender)
+    (stake-key { token-id: token-id, owner: owner })
+    (boost-multiplier (get-boost-multiplier token-id))
+    (collection (map-get? nft-collections token-id))
+    (lock-end-block (+ stacks-block-height lock-period))
+  )
+    (asserts! (not (var-get contract-paused)) ERR_CONTRACT_PAUSED)
+    (asserts! (is-nft-owner token-id owner) ERR_NOT_OWNER)
+    (asserts! (is-none (map-get? staked-nfts stake-key)) ERR_ALREADY_STAKED)
+    (asserts! (is-some (map-get? lock-period-multipliers lock-period)) ERR_INVALID_LOCK_PERIOD)
+    
+    (map-set staked-nfts stake-key {
+      staked-at: stacks-block-height,
+      boost-multiplier: boost-multiplier,
+      rewards-earned: u0,
+      last-claim: stacks-block-height
+    })
+    
+    (map-set nft-lock-info stake-key {
+      lock-period: lock-period,
+      lock-end-block: lock-end-block
+    })
+    
+    (update-user-stake owner 1)
+    (var-set total-staked-count (+ (var-get total-staked-count) u1))
+    
+    (match collection
+      some-collection (update-collection-stake owner some-collection 1)
+      true
+    )
+    
+    (ok true)
+  )
+)
+
 (define-public (unstake-nft (token-id uint))
   (let (
     (owner tx-sender)
@@ -222,8 +310,10 @@
     ))
   )
     (asserts! (not (var-get contract-paused)) ERR_CONTRACT_PAUSED)
+    (asserts! (is-lock-expired token-id owner) ERR_STILL_LOCKED)
     
     (map-delete staked-nfts stake-key)
+    (map-delete nft-lock-info stake-key)
     (update-user-stake owner -1)
     (var-set total-staked-count (- (var-get total-staked-count) u1))
     
@@ -388,4 +478,34 @@
 
 (define-read-only (get-collection-bonus-for-user (user principal) (collection (string-ascii 50)))
   (get-collection-bonus user collection)
+)
+
+(define-read-only (get-nft-lock-info (token-id uint) (owner principal))
+  (map-get? nft-lock-info { token-id: token-id, owner: owner })
+)
+
+(define-read-only (get-lock-period-multiplier (lock-period uint))
+  (map-get? lock-period-multipliers lock-period)
+)
+
+(define-read-only (is-nft-locked (token-id uint) (owner principal))
+  (not (is-lock-expired token-id owner))
+)
+
+(define-read-only (get-lock-time-remaining (token-id uint) (owner principal))
+  (let (
+    (lock-info (map-get? nft-lock-info { token-id: token-id, owner: owner }))
+  )
+    (match lock-info
+      some-lock (let (
+        (lock-end (get lock-end-block some-lock))
+      )
+        (if (> lock-end stacks-block-height)
+          (some (- lock-end stacks-block-height))
+          (some u0)
+        )
+      )
+      none
+    )
+  )
 )
