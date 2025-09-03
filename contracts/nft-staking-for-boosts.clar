@@ -183,6 +183,111 @@
   )
 )
 
+(define-private (stake-single-nft (token-id uint))
+  (let (
+    (owner tx-sender)
+    (stake-key { token-id: token-id, owner: owner })
+    (boost-multiplier (get-boost-multiplier token-id))
+    (collection (map-get? nft-collections token-id))
+  )
+    (asserts! (is-nft-owner token-id owner) ERR_NOT_OWNER)
+    (asserts! (is-none (map-get? staked-nfts stake-key)) ERR_ALREADY_STAKED)
+    
+    (map-set staked-nfts stake-key {
+      staked-at: stacks-block-height,
+      boost-multiplier: boost-multiplier,
+      rewards-earned: u0,
+      last-claim: stacks-block-height
+    })
+    
+    (update-user-stake owner 1)
+    (var-set total-staked-count (+ (var-get total-staked-count) u1))
+    
+    (match collection
+      some-collection (update-collection-stake owner some-collection 1)
+      true
+    )
+    
+    (ok token-id)
+  )
+)
+
+(define-private (unstake-single-nft (token-id uint))
+  (let (
+    (owner tx-sender)
+    (stake-key { token-id: token-id, owner: owner })
+    (stake-info (unwrap! (map-get? staked-nfts stake-key) ERR_NOT_STAKED))
+    (collection (map-get? nft-collections token-id))
+    (pending-rewards (calculate-rewards-with-collection 
+      token-id
+      owner
+      (get staked-at stake-info) 
+      (get boost-multiplier stake-info)
+      (get last-claim stake-info)
+    ))
+  )
+    (asserts! (is-lock-expired token-id owner) ERR_STILL_LOCKED)
+    
+    (map-delete staked-nfts stake-key)
+    (map-delete nft-lock-info stake-key)
+    (update-user-stake owner -1)
+    (var-set total-staked-count (- (var-get total-staked-count) u1))
+    
+    (match collection
+      some-collection (update-collection-stake owner some-collection -1)
+      true
+    )
+    
+    (if (> pending-rewards u0)
+      (begin
+        (try! (ft-mint? boost-token pending-rewards owner))
+        (var-set total-rewards-distributed (+ (var-get total-rewards-distributed) pending-rewards))
+      )
+      true
+    )
+    
+    (ok pending-rewards)
+  )
+)
+
+(define-private (claim-single-nft-rewards (token-id uint))
+  (let (
+    (owner tx-sender)
+    (stake-key { token-id: token-id, owner: owner })
+    (stake-info (unwrap! (map-get? staked-nfts stake-key) ERR_NOT_STAKED))
+    (pending-rewards (calculate-rewards-with-collection 
+      token-id
+      owner
+      (get staked-at stake-info) 
+      (get boost-multiplier stake-info)
+      (get last-claim stake-info)
+    ))
+  )
+    (asserts! (> pending-rewards u0) ERR_INVALID_AMOUNT)
+    
+    (map-set staked-nfts stake-key (merge stake-info { 
+      last-claim: stacks-block-height,
+      rewards-earned: (+ (get rewards-earned stake-info) pending-rewards)
+    }))
+    
+    (let (
+      (user-stake (default-to 
+        { total-staked: u0, last-claim: stacks-block-height, total-rewards: u0 }
+        (map-get? user-stakes owner)
+      ))
+    )
+      (map-set user-stakes owner (merge user-stake {
+        last-claim: stacks-block-height,
+        total-rewards: (+ (get total-rewards user-stake) pending-rewards)
+      }))
+    )
+    
+    (try! (ft-mint? boost-token pending-rewards owner))
+    (var-set total-rewards-distributed (+ (var-get total-rewards-distributed) pending-rewards))
+    (ok pending-rewards)
+  )
+)
+
 (define-public (mint-nft (token-id uint) (recipient principal))
   (begin
     (asserts! (is-contract-owner) ERR_NOT_AUTHORIZED)
@@ -373,6 +478,61 @@
   )
 )
 
+(define-public (stake-nfts-batch (token-ids (list 20 uint)))
+  (begin
+    (asserts! (not (var-get contract-paused)) ERR_CONTRACT_PAUSED)
+    (fold check-and-stake token-ids (ok (list)))
+  )
+)
+
+(define-private (check-and-stake (token-id uint) (acc (response (list 20 uint) uint)))
+  (match acc
+    ok-list (match (stake-single-nft token-id)
+      success (ok (unwrap-panic (as-max-len? (append ok-list token-id) u20)))
+      error (err error)
+    )
+    error (err error)
+  )
+)
+
+(define-public (unstake-nfts-batch (token-ids (list 20 uint)))
+  (begin
+    (asserts! (not (var-get contract-paused)) ERR_CONTRACT_PAUSED)
+    (ok (fold check-and-unstake token-ids { total-rewards: u0, successful: (list) }))
+  )
+)
+
+(define-private (check-and-unstake (token-id uint) (acc { total-rewards: uint, successful: (list 20 uint) }))
+  (match (unstake-single-nft token-id)
+    success (let (
+      (new-total (+ (get total-rewards acc) success))
+      (new-list (unwrap-panic (as-max-len? (append (get successful acc) token-id) u20)))
+    )
+      { total-rewards: new-total, successful: new-list }
+    )
+    error acc
+  )
+)
+
+(define-public (claim-rewards-batch (token-ids (list 20 uint)))
+  (begin
+    (asserts! (not (var-get contract-paused)) ERR_CONTRACT_PAUSED)
+    (ok (fold check-and-claim token-ids { total-claimed: u0, successful: (list) }))
+  )
+)
+
+(define-private (check-and-claim (token-id uint) (acc { total-claimed: uint, successful: (list 20 uint) }))
+  (match (claim-single-nft-rewards token-id)
+    success (let (
+      (new-total (+ (get total-claimed acc) success))
+      (new-list (unwrap-panic (as-max-len? (append (get successful acc) token-id) u20)))
+    )
+      { total-claimed: new-total, successful: new-list }
+    )
+    error acc
+  )
+)
+
 (define-public (claim-all-rewards)
   (let (
     (owner tx-sender)
@@ -508,4 +668,31 @@
       none
     )
   )
+)
+
+(define-read-only (get-pending-rewards-batch (token-ids (list 20 uint)) (owner principal))
+  (map get-single-pending-reward-helper token-ids)
+)
+
+(define-private (get-single-pending-reward-helper (token-id uint))
+  (match (get-pending-rewards token-id tx-sender)
+    ok-result ok-result
+    err-result u0
+  )
+)
+
+(define-read-only (get-stake-info-batch (token-ids (list 20 uint)) (owner principal))
+  (map get-single-stake-helper token-ids)
+)
+
+(define-private (get-single-stake-helper (token-id uint))
+  (map-get? staked-nfts { token-id: token-id, owner: tx-sender })
+)
+
+(define-read-only (get-batch-lock-status (token-ids (list 20 uint)) (owner principal))
+  (map get-single-lock-status-helper token-ids)
+)
+
+(define-private (get-single-lock-status-helper (token-id uint))
+  (is-nft-locked token-id tx-sender)
 )
