@@ -12,6 +12,8 @@
 (define-constant ERR_INVALID_COLLECTION (err u110))
 (define-constant ERR_STILL_LOCKED (err u111))
 (define-constant ERR_INVALID_LOCK_PERIOD (err u112))
+(define-constant ERR_REFERRER_ALREADY_SET (err u113))
+(define-constant ERR_CANNOT_REFER_SELF (err u114))
 
 (define-fungible-token boost-token)
 
@@ -72,10 +74,24 @@
   }
 )
 
+(define-map user-referrers
+  principal
+  principal
+)
+
+(define-map referral-stats
+  principal
+  {
+    total-referrals: uint,
+    total-referral-rewards: uint
+  }
+)
+
 (define-data-var base-reward-rate uint u10)
 (define-data-var total-staked-count uint u0)
 (define-data-var contract-paused bool false)
 (define-data-var total-rewards-distributed uint u0)
+(define-data-var referral-bonus-rate uint u10)
 
 (define-private (get-boost-multiplier (token-id uint))
   (default-to u100 (map-get? nft-boost-rates token-id))
@@ -250,6 +266,36 @@
   )
 )
 
+(define-private (distribute-referral-bonus (user principal) (reward-amount uint))
+  (let (
+    (referrer (map-get? user-referrers user))
+  )
+    (match referrer
+      some-referrer (let (
+        (bonus-amount (/ (* reward-amount (var-get referral-bonus-rate)) u100))
+        (referrer-stats (default-to 
+          { total-referrals: u0, total-referral-rewards: u0 }
+          (map-get? referral-stats some-referrer)
+        ))
+      )
+        (if (> bonus-amount u0)
+          (begin
+            (try! (ft-mint? boost-token bonus-amount some-referrer))
+            (map-set referral-stats some-referrer {
+              total-referrals: (get total-referrals referrer-stats),
+              total-referral-rewards: (+ (get total-referral-rewards referrer-stats) bonus-amount)
+            })
+            (var-set total-rewards-distributed (+ (var-get total-rewards-distributed) bonus-amount))
+            (ok bonus-amount)
+          )
+          (ok u0)
+        )
+      )
+      (ok u0)
+    )
+  )
+)
+
 (define-private (claim-single-nft-rewards (token-id uint))
   (let (
     (owner tx-sender)
@@ -284,6 +330,7 @@
     
     (try! (ft-mint? boost-token pending-rewards owner))
     (var-set total-rewards-distributed (+ (var-get total-rewards-distributed) pending-rewards))
+    (try! (distribute-referral-bonus owner pending-rewards))
     (ok pending-rewards)
   )
 )
@@ -320,6 +367,41 @@
     (asserts! (is-contract-owner) ERR_NOT_AUTHORIZED)
     (asserts! (> multiplier u0) ERR_INVALID_AMOUNT)
     (map-set lock-period-multipliers lock-period multiplier)
+    (ok true)
+  )
+)
+
+(define-public (set-referral-bonus-rate (new-rate uint))
+  (begin
+    (asserts! (is-contract-owner) ERR_NOT_AUTHORIZED)
+    (asserts! (<= new-rate u50) ERR_INVALID_AMOUNT)
+    (var-set referral-bonus-rate new-rate)
+    (ok true)
+  )
+)
+
+(define-public (set-referrer (referrer principal))
+  (let (
+    (user tx-sender)
+    (existing-referrer (map-get? user-referrers user))
+  )
+    (asserts! (is-none existing-referrer) ERR_REFERRER_ALREADY_SET)
+    (asserts! (not (is-eq user referrer)) ERR_CANNOT_REFER_SELF)
+    
+    (map-set user-referrers user referrer)
+    
+    (let (
+      (referrer-stats (default-to 
+        { total-referrals: u0, total-referral-rewards: u0 }
+        (map-get? referral-stats referrer)
+      ))
+    )
+      (map-set referral-stats referrer {
+        total-referrals: (+ (get total-referrals referrer-stats) u1),
+        total-referral-rewards: (get total-referral-rewards referrer-stats)
+      })
+    )
+    
     (ok true)
   )
 )
@@ -695,4 +777,16 @@
 
 (define-private (get-single-lock-status-helper (token-id uint))
   (is-nft-locked token-id tx-sender)
+)
+
+(define-read-only (get-referrer (user principal))
+  (map-get? user-referrers user)
+)
+
+(define-read-only (get-referral-stats (referrer principal))
+  (map-get? referral-stats referrer)
+)
+
+(define-read-only (get-referral-bonus-rate)
+  (var-get referral-bonus-rate)
 )
