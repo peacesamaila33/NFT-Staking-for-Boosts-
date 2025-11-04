@@ -87,6 +87,11 @@
   }
 )
 
+(define-map reward-destinations
+  principal
+  principal
+)
+
 (define-data-var base-reward-rate uint u10)
 (define-data-var total-staked-count uint u0)
 (define-data-var contract-paused bool false)
@@ -116,6 +121,17 @@
     (match lock-info
       some-lock (default-to u100 (map-get? lock-period-multipliers (get lock-period some-lock)))
       u100
+    )
+  )
+)
+
+(define-private (resolve-reward-recipient (user principal))
+  (let (
+    (dest (map-get? reward-destinations user))
+  )
+    (match dest
+      some-dest some-dest
+      user
     )
   )
 )
@@ -231,6 +247,7 @@
 (define-private (unstake-single-nft (token-id uint))
   (let (
     (owner tx-sender)
+    (recipient (resolve-reward-recipient tx-sender))
     (stake-key { token-id: token-id, owner: owner })
     (stake-info (unwrap! (map-get? staked-nfts stake-key) ERR_NOT_STAKED))
     (collection (map-get? nft-collections token-id))
@@ -256,7 +273,7 @@
     
     (if (> pending-rewards u0)
       (begin
-        (try! (ft-mint? boost-token pending-rewards owner))
+        (try! (ft-mint? boost-token pending-rewards recipient))
         (var-set total-rewards-distributed (+ (var-get total-rewards-distributed) pending-rewards))
       )
       true
@@ -299,6 +316,7 @@
 (define-private (claim-single-nft-rewards (token-id uint))
   (let (
     (owner tx-sender)
+    (recipient (resolve-reward-recipient tx-sender))
     (stake-key { token-id: token-id, owner: owner })
     (stake-info (unwrap! (map-get? staked-nfts stake-key) ERR_NOT_STAKED))
     (pending-rewards (calculate-rewards-with-collection 
@@ -328,7 +346,7 @@
       }))
     )
     
-    (try! (ft-mint? boost-token pending-rewards owner))
+    (try! (ft-mint? boost-token pending-rewards recipient))
     (var-set total-rewards-distributed (+ (var-get total-rewards-distributed) pending-rewards))
     (try! (distribute-referral-bonus owner pending-rewards))
     (ok pending-rewards)
@@ -402,6 +420,15 @@
       })
     )
     
+    (ok true)
+  )
+)
+
+(define-public (set-reward-destination (destination principal))
+  (let (
+    (user tx-sender)
+  )
+    (map-set reward-destinations user destination)
     (ok true)
   )
 )
@@ -485,6 +512,7 @@
 (define-public (unstake-nft (token-id uint))
   (let (
     (owner tx-sender)
+    (recipient (resolve-reward-recipient tx-sender))
     (stake-key { token-id: token-id, owner: owner })
     (stake-info (unwrap! (map-get? staked-nfts stake-key) ERR_NOT_STAKED))
     (collection (map-get? nft-collections token-id))
@@ -511,7 +539,7 @@
     
     (if (> pending-rewards u0)
       (begin
-        (try! (ft-mint? boost-token pending-rewards owner))
+        (try! (ft-mint? boost-token pending-rewards recipient))
         (var-set total-rewards-distributed (+ (var-get total-rewards-distributed) pending-rewards))
       )
       true
@@ -524,6 +552,7 @@
 (define-public (claim-rewards (token-id uint))
   (let (
     (owner tx-sender)
+    (recipient (resolve-reward-recipient tx-sender))
     (stake-key { token-id: token-id, owner: owner })
     (stake-info (unwrap! (map-get? staked-nfts stake-key) ERR_NOT_STAKED))
     (pending-rewards (calculate-rewards-with-collection 
@@ -554,7 +583,7 @@
       }))
     )
     
-    (try! (ft-mint? boost-token pending-rewards owner))
+    (try! (ft-mint? boost-token pending-rewards recipient))
     (var-set total-rewards-distributed (+ (var-get total-rewards-distributed) pending-rewards))
     (ok pending-rewards)
   )
@@ -789,4 +818,8 @@
 
 (define-read-only (get-referral-bonus-rate)
   (var-get referral-bonus-rate)
+)
+
+(define-read-only (get-reward-destination (user principal))
+  (map-get? reward-destinations user)
 )
